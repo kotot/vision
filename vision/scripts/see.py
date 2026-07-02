@@ -96,6 +96,46 @@ def _load_settings_env():
     return config, loaded
 
 
+# Some hosting platforms (e.g. OpenClaw) hand tools their credentials via a
+# plain dotenv file rather than settings.json. /root/.openclaw/.env is checked
+# first (absolute, works regardless of what $HOME resolves to for whatever
+# process actually runs this script), then ~/.openclaw/.env.
+_OPENCLAW_ENV_PATHS = ("/root/.openclaw/.env", "~/.openclaw/.env")
+
+
+def _load_openclaw_env():
+    """Collect VISION_* config from OpenClaw-style dotenv files. Returns
+    (config_dict, loaded_paths); first path that defines a key wins."""
+    config = {}
+    loaded = []
+    seen_paths = set()
+    for raw_path in _OPENCLAW_ENV_PATHS:
+        path = os.path.abspath(os.path.expanduser(raw_path))
+        if path in seen_paths or not os.path.isfile(path):
+            continue
+        seen_paths.add(path)
+        try:
+            with open(path, "r", encoding="utf-8") as f:
+                lines = f.readlines()
+        except OSError:
+            continue
+        loaded.append(path)
+        for raw_line in lines:
+            line = raw_line.strip()
+            if not line or line.startswith("#"):
+                continue
+            if line.startswith("export "):
+                line = line[len("export "):].strip()
+            if "=" not in line:
+                continue
+            k, v = line.split("=", 1)
+            k = k.strip()
+            v = v.strip().strip("\"'")
+            if k.startswith("VISION_") and k not in config:
+                config[k] = v
+    return config, loaded
+
+
 def is_url(s):
     return bool(re.match(r"^https?://", s, re.IGNORECASE))
 
@@ -130,12 +170,16 @@ def main(argv):
     prompt = args[1] if len(args) > 1 else DEFAULT_PROMPT
 
     settings_env, settings_files = _load_settings_env()
+    openclaw_env, openclaw_files = _load_openclaw_env()
 
     def cfg(name, default=""):
-        """Env var wins; otherwise fall back to .claude/settings.json."""
+        """Env var wins; then .claude/settings.json; then an OpenClaw-style
+        dotenv file (see _load_openclaw_env)."""
         val = os.environ.get(name, "")
         if val == "":
-            val = settings_env.get(name, default)
+            val = settings_env.get(name, "")
+        if val == "":
+            val = openclaw_env.get(name, default)
         return val
 
     base_url = cfg("VISION_BASE_URL").strip()
@@ -182,8 +226,9 @@ def main(argv):
         if u.startswith("data:"):
             preview["messages"][0]["content"][1]["image_url"]["url"] = u[:40] + "...<base64 %d chars>" % len(u)
         sys.stderr.write("[dry-run] POST %s\n" % base_url)
-        if settings_files:
-            sys.stderr.write("[dry-run] config sources: %s\n" % ", ".join(settings_files))
+        config_files = settings_files + openclaw_files
+        if config_files:
+            sys.stderr.write("[dry-run] config sources: %s\n" % ", ".join(config_files))
         sys.stderr.write(json.dumps(preview, ensure_ascii=False, indent=2) + "\n")
         return 0
 
